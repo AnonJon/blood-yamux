@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Every Monday, and by hand, against the newest Blood release.
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,13 +21,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
-      BLOOD_VERSION: 0.0.19
+      BLOOD_VERSION: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || '0.0.19' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Blood
         run: |
+          if [ "$BLOOD_VERSION" = latest ]; then
+            url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/anomalyco/blood/releases/latest)
+            BLOOD_VERSION=${url##*/v}
+          fi
           curl -fsSL -o "$RUNNER_TEMP/install.sh" \
             "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
