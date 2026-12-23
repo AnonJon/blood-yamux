@@ -1,0 +1,3 @@
+/// `core` is `yamux`, `tcp` is `yamux.tcp`. `interop` runs both against HashiCorp's; it isn't part of
+/// what others install.
+Workspace { members: ["core", "tcp", "interop"] }

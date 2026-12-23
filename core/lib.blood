@@ -1,0 +1,465 @@
+/// Many independent streams over one reliable, ordered connection, such as TCP.
+///
+/// A [[Session]] is one end of the connection. It does no I/O: give it the bytes that arrive with
+/// `receive`, act on each `next_event`, and send what `outgoing` holds.
+namespace yamux
+
+/// The window every stream starts with, in bytes, and the smallest a session can use.
+pub const INITIAL_WINDOW: u64 = 262144
+
+priv const MAX_U32: u64 = 4294967295
+
+@derive(Copy, Eq, Show)
+pub enum Side {
+    /// The end that dialed. Its streams have odd ids.
+    Client,
+    /// The end that was dialed. Its streams have even ids.
+    Server,
+}
+
+@derive(Copy)
+pub struct Config {
+    /// How many unread bytes one stream may hold, from [[INITIAL_WINDOW]] to 4 GiB less a byte. A
+    /// value outside that is moved to the nearest end.
+    pub window: u64 = INITIAL_WINDOW,
+    /// How many streams the peer may have open at once. More are reset. A peer can make the session
+    /// hold this many windows of unread data.
+    pub max_streams: u64 = 256,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The peer opened a stream.
+    Opened { stream: u32 },
+    /// Data arrived. It isn't repeated for data left unread.
+    Readable { stream: u32 },
+    /// The peer made room after a `write` that took only part of its bytes.
+    Writable { stream: u32 },
+    /// The peer finished writing and everything it wrote has been read.
+    Finished { stream: u32 },
+    /// The peer reset the stream, or broke its rules and had it reset. It is gone, with any unread
+    /// data.
+    Reset { stream: u32 },
+    /// The peer answered the `ping` that returned `value`.
+    Pong { value: u32 },
+    /// The peer will take no new streams. After `Normal`, open ones carry on.
+    GoAway { code: Code },
+}
+
+/// Why a session is ending.
+@derive(Copy, Eq, Show)
+pub enum Code { Normal, Protocol, Internal, Other { value: u32 } }
+
+/// The peer broke the protocol, and the session can't go on. `outgoing` then ends with a `GoAway`
+/// that tells it so.
+@derive(Copy, Eq, Show)
+pub enum Broken {
+    /// A frame had a protocol version other than 0.
+    Version { got: u8 },
+    /// A frame had an unknown type.
+    Kind { got: u8 },
+    /// The peer opened stream 0 or one with an id that is this side's to use.
+    BadId { stream: u32 },
+    /// The peer opened a stream that is already open.
+    Duplicate { stream: u32 },
+    /// The peer sent more than the window allows, or made it larger than 4 GiB.
+    Window { stream: u32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadStream {
+    /// There is no such stream: it was never opened, was reset, or both sides finished it.
+    Missing,
+    /// This side has finished the stream.
+    Finished,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CantOpen {
+    /// One side has said it is going away.
+    GoingAway,
+    /// The peer broke the protocol.
+    Broken,
+    /// Every stream id has been used.
+    OutOfIds,
+}
+
+priv const HEADER: u64 = 12
+
+priv const DATA: u8 = 0
+priv const WINDOW: u8 = 1
+priv const PING: u8 = 2
+priv const GO_AWAY: u8 = 3
+
+priv const SYN: u16 = 1
+priv const ACK: u16 = 2
+priv const FIN: u16 = 4
+priv const RST: u16 = 8
+
+/// Bytes added at the back and taken from the front.
+priv struct Queue { bytes: std.bytes.Bytes, head: u64 = 0 }
+
+priv fn Queue.new() -> Queue { Queue { bytes: std.bytes.Bytes.new() } }
+
+priv fn Queue.len(q: Queue) -> u64 { q.bytes.len() - q.head }
+
+priv fn Queue.view_of(q: Queue) -> [u8] { q.bytes.view_range(q.head, q.bytes.len()) }
+
+priv fn Queue.drop_front(mut q: Queue, count: u64) {
+    q.head += count
+    // Moving the rest down only once half is spent keeps this cheap however little is taken.
+    if q.head * 2 >= q.bytes.len() {
+        q.bytes.consume(q.head)
+        q.head = 0
+    }
+}
+
+priv struct Stream {
+    unread: Queue,
+    /// How many more bytes the peer may send.
+    credit: u64,
+    /// How many more bytes this side may send.
+    room: u64,
+    /// This side has finished.
+    finished: bool = false,
+    peer_finished: bool = false,
+    /// `Finished` has been queued.
+    told: bool = false,
+    /// `Readable` is queued.
+    readable: bool = false,
+    /// A `write` was cut short.
+    waiting: bool = false,
+}
+
+/// The payload of a data frame that is still arriving. `stream` is 0, which is never open, if there
+/// was no such stream when the frame began: one opened since must not get the rest.
+@derive(Copy)
+priv struct Body { stream: u32, left: u64, fin: bool }
+
+/// One end of a connection.
+pub struct Session {
+    priv side: Side,
+    priv window: u64,
+    priv max_streams: u64,
+    priv streams: Map<u32, Stream>,
+    /// How many of `streams` the peer opened.
+    priv theirs: u64 = 0,
+    priv next_id: u64,
+    priv next_ping: u32 = 0,
+    priv leaving: bool = false,
+    priv broken: Option<Broken> = .None,
+    priv events: std.VecDeque<Event>,
+    priv out: Queue,
+    /// The part of a frame header that has arrived.
+    priv header: Vec<u8>,
+    priv body: Option<Body> = .None,
+}
+
+/// The end that dialed the connection.
+pub fn Session.client() -> Session { Session.with_config(.Client, Config {}) }
+
+/// The end that was dialed.
+pub fn Session.server() -> Session { Session.with_config(.Server, Config {}) }
+
+pub fn Session.with_config(side: Side, config: Config) -> Session {
+    Session {
+        side,
+        window: std.num.clamp(config.window, INITIAL_WINDOW, MAX_U32),
+        max_streams: config.max_streams,
+        streams: Map.new<u32, Stream>(),
+        next_id: if side == Side.Client { 1 } else { 2 },
+        events: std.VecDeque.new<Event>(),
+        out: Queue.new(),
+        header: [],
+    }
+}
+
+/// Takes bytes that arrived from the peer, cut anywhere. Handle every `next_event` afterwards.
+pub fn Session.receive(mut s: Session, bytes: [u8]) fails { Broken } {
+    if s.broken is .Some(why) { fail why }
+    let at: u64 = 0
+    while at < bytes.len() {
+        if s.body is .Some(body) {
+            let take = std.num.min(body.left, bytes.len() - at)
+            s.store(body.stream, bytes[at..at + take])
+            at += take
+            if take == body.left {
+                s.body = .None
+                if body.fin { s.peer_finish(body.stream) }
+            } else {
+                s.body = .Some(Body { left: body.left - take, ..body })
+            }
+            continue
+        }
+        let take = std.num.min(HEADER - s.header.len(), bytes.len() - at)
+        s.header.push_bytes(bytes[at..at + take])
+        at += take
+        if s.header.len() == HEADER { s.frame()? }
+    }
+}
+
+/// The next thing that happened, oldest first.
+pub fn Session.next_event(mut s: Session) -> Option<Event> {
+    while s.events.pop_front() is .Some(event) {
+        if event is .Readable(id) {
+            // The stream may have been reset, or its data read, since this was queued.
+            let any = false
+            let _ = s.streams.modify(id) { mut st =>
+                st.readable = false
+                any = st.unread.len() > 0
+            }
+            if !any { continue }
+        }
+        if event is .Writable(id) && !s.streams.contains(id) { continue }
+        return .Some(event)
+    }
+    .None
+}
+
+/// Opens a stream and returns its id. It can be written to at once; if the peer won't take it, a
+/// `Reset` follows.
+pub fn Session.open(mut s: Session) -> u32 fails { CantOpen } {
+    if s.broken.is_some() { fail .Broken }
+    if s.leaving { fail .GoingAway }
+    if s.next_id > MAX_U32 { fail .OutOfIds }
+    let id = s.next_id.to_u32()
+    s.next_id += 2
+    s.add(id)
+    s.send(WINDOW, SYN, id, s.window - INITIAL_WINDOW)
+    id
+}
+
+/// Queues as much of `bytes` as the peer has room for and returns how much that was. If it wasn't
+/// all, a `Writable` says when to send the rest.
+pub fn Session.write(mut s: Session, stream: u32, bytes: [u8]) -> u64 fails { BadStream } {
+    let .Some(st) = s.streams.get_view(stream) else { fail .Missing }
+    if st.finished { fail .Finished }
+    let take = std.num.min(bytes.len(), st.room)
+    let short = take < bytes.len()
+    let _ = s.streams.modify(stream) { mut st =>
+        st.room -= take
+        st.waiting = short
+    }
+    if take > 0 {
+        s.send(DATA, 0, stream, take)
+        s.out.bytes.push_bytes(bytes[..take])
+    }
+    take
+}
+
+/// Moves up to `max` unread bytes to the end of `into` and returns how many. 0 means there are none
+/// for now. Reading is what lets the peer send more.
+pub fn Session.read(mut s: Session, stream: u32, mut into: std.bytes.Bytes, max: u64) -> u64 fails { BadStream } {
+    let .Some(st) = s.streams.get_view(stream) else { fail .Missing }
+    let take = std.num.min(max, st.unread.len())
+    into.push_bytes(st.unread.view_of()[..take])
+    let window = s.window
+    // Bytes the peer has already spent credit on but that haven't all arrived.
+    let coming: u64 = if s.body is .Some(body) && body.stream == stream { body.left } else { 0 }
+    let grant: u64 = 0
+    let _ = s.streams.modify(stream) { mut st =>
+        st.unread.drop_front(take)
+        // Small grants would cost a frame each, so they wait until half the window is free.
+        let free = window - st.unread.len() - st.credit - coming
+        if !st.peer_finished && free >= window / 2 {
+            grant = free
+            st.credit += free
+        }
+    }
+    if grant > 0 { s.send(WINDOW, 0, stream, grant) }
+    s.settle(stream)
+    take
+}
+
+/// How many bytes a `read` would find now.
+pub fn Session.unread(s: Session, stream: u32) -> u64 fails { BadStream } {
+    let .Some(st) = s.streams.get_view(stream) else { fail .Missing }
+    st.unread.len()
+}
+
+/// Whether the peer has finished and everything it wrote has been read.
+pub fn Session.at_end(s: Session, stream: u32) -> bool fails { BadStream } {
+    let .Some(st) = s.streams.get_view(stream) else { fail .Missing }
+    st.peer_finished && st.unread.len() == 0
+}
+
+/// Ends this side's writing. The peer can still write, and the stream closes once it finishes too.
+pub fn Session.finish(mut s: Session, stream: u32) fails { BadStream } {
+    let .Some(st) = s.streams.get_view(stream) else { fail .Missing }
+    if st.finished { fail .Finished }
+    let _ = s.streams.modify(stream) { mut st => st.finished = true }
+    s.send(WINDOW, FIN, stream, 0)
+    s.settle(stream)
+}
+
+/// Drops a stream at once, in both directions, with any unread data.
+pub fn Session.reset(mut s: Session, stream: u32) fails { BadStream } {
+    if !s.streams.contains(stream) { fail .Missing }
+    s.forget(stream)
+    s.send(WINDOW, RST, stream, 0)
+}
+
+/// Asks the peer to answer, to measure the round trip or see that it's there. A `Pong` with the
+/// returned value follows.
+pub fn Session.ping(mut s: Session) -> u32 {
+    let value = s.next_ping
+    s.next_ping = value.wrapping_add(1)
+    s.send(PING, SYN, 0, value.to_u64())
+    value
+}
+
+/// Tells the peer that no new streams will be opened or taken. Open ones carry on.
+pub fn Session.go_away(mut s: Session, code: Code) {
+    s.leaving = true
+    let value: u32 = match code {
+        .Normal => 0,
+        .Protocol => 1,
+        .Internal => 2,
+        .Other(value) => value,
+    }
+    s.send(GO_AWAY, 0, 0, value.to_u64())
+}
+
+/// The bytes to send to the peer. Call `sent` with how many were.
+pub fn Session.outgoing(s: Session) -> [u8] { s.out.view_of() }
+
+/// Drops the first `count` bytes of `outgoing`.
+pub fn Session.sent(mut s: Session, count: u64) requires count <= s.outgoing().len() {
+    s.out.drop_front(count)
+}
+
+/// How many streams are open.
+pub fn Session.open_streams(s: Session) -> u64 { s.streams.len() }
+
+priv fn Session.send(mut s: Session, kind: u8, flags: u16, stream: u32, length: u64) {
+    s.out.bytes.push_byte(0)
+    s.out.bytes.push_byte(kind)
+    s.out.bytes.push_u16_be(flags)
+    s.out.bytes.push_u32_be(stream)
+    s.out.bytes.push_u32_be(length.to_u32())
+}
+
+/// Whether the peer is the one that opens streams with this id.
+priv fn Session.is_theirs(s: Session, id: u32) -> bool { (id % 2 == 1) == (s.side == Side.Server) }
+
+priv fn Session.add(mut s: Session, id: u32) {
+    if s.is_theirs(id) { s.theirs += 1 }
+    s.streams.insert(id, Stream { unread: Queue.new(), credit: s.window, room: INITIAL_WINDOW })
+}
+
+priv fn Session.forget(mut s: Session, id: u32) {
+    if s.streams.remove(id).is_some() && s.is_theirs(id) { s.theirs -= 1 }
+}
+
+/// Acts on the complete frame header in `s.header`.
+priv fn Session.frame(mut s: Session) fails { Broken } {
+    let (version, kind) = (s.header[0], s.header[1])
+    let flags = s.header[2].to_u16() << 8 | s.header[3].to_u16()
+    let id = u32_at(s.header, 4)
+    let length = u32_at(s.header, 8)
+    s.header.clear()
+    if version != 0 { s.give_up(.Version(version))? }
+    if kind == DATA || kind == WINDOW { return s.stream_frame(kind, flags, id, length.to_u64())? }
+    if kind == PING {
+        if flags & SYN != 0 {
+            s.send(PING, ACK, 0, length.to_u64())
+        } else {
+            s.events.push_back(.Pong(length))
+        }
+        return
+    }
+    if kind == GO_AWAY {
+        s.leaving = true
+        let code: Code = if length == 0 { .Normal } else if length == 1 { .Protocol } else if length == 2 { .Internal } else { .Other(length) }
+        s.events.push_back(.GoAway(code))
+        return
+    }
+    s.give_up(.Kind(kind))?
+}
+
+priv fn Session.stream_frame(mut s: Session, kind: u8, flags: u16, id: u32, length: u64) fails { Broken } {
+    if flags & SYN != 0 {
+        if id == 0 || !s.is_theirs(id) { s.give_up(.BadId(id))? }
+        if s.streams.contains(id) { s.give_up(.Duplicate(id))? }
+        if s.leaving || s.theirs >= s.max_streams {
+            s.send(WINDOW, RST, id, 0)
+        } else {
+            s.add(id)
+            s.send(WINDOW, ACK, id, s.window - INITIAL_WINDOW)
+            s.events.push_back(.Opened(id))
+        }
+    }
+    if flags & RST != 0 && s.streams.contains(id) {
+        s.forget(id)
+        s.events.push_back(.Reset(id))
+    }
+    // A frame for a stream that isn't here is normal: it was on its way when the stream was reset.
+    // Its payload still has to be skipped.
+    let fin = flags & FIN != 0
+    if kind == DATA {
+        if s.streams.get_view(id) is .Some(st) {
+            if length > st.credit { s.give_up(.Window(id))? }
+            if st.peer_finished && length > 0 {
+                // Data after the end can't be trusted or silently dropped.
+                s.forget(id)
+                s.send(WINDOW, RST, id, 0)
+                s.events.push_back(.Reset(id))
+            }
+        }
+        let _ = s.streams.modify(id) { mut st => st.credit -= length }
+        if length > 0 {
+            s.body = .Some(Body { stream: if s.streams.contains(id) { id } else { 0 }, left: length, fin })
+            return
+        }
+    } else if s.streams.get_view(id) is .Some(st) {
+        if st.room + length > MAX_U32 { s.give_up(.Window(id))? }
+        let wake = st.waiting && length > 0
+        let _ = s.streams.modify(id) { mut st =>
+            st.room += length
+            if wake { st.waiting = false }
+        }
+        if wake { s.events.push_back(.Writable(id)) }
+    }
+    if fin { s.peer_finish(id) }
+}
+
+/// Adds arriving data to its stream, if that's still open.
+priv fn Session.store(mut s: Session, id: u32, bytes: [u8]) {
+    let announce = false
+    let _ = s.streams.modify(id) { mut st =>
+        st.unread.bytes.push_bytes(bytes)
+        announce = !st.readable
+        st.readable = true
+    }
+    if announce { s.events.push_back(.Readable(id)) }
+}
+
+priv fn Session.peer_finish(mut s: Session, id: u32) {
+    let _ = s.streams.modify(id) { mut st => st.peer_finished = true }
+    s.settle(id)
+}
+
+/// Reports the end of the peer's data once it's all read, and drops a stream both sides are done
+/// with.
+priv fn Session.settle(mut s: Session, id: u32) {
+    let .Some(st) = s.streams.get_view(id) else { return }
+    if !st.peer_finished || st.unread.len() > 0 { return }
+    let (told, finished) = (st.told, st.finished)
+    if !told { s.events.push_back(.Finished(id)) }
+    if finished {
+        s.forget(id)
+    } else {
+        let _ = s.streams.modify(id) { mut st => st.told = true }
+    }
+}
+
+/// Ends the session because the peer broke the protocol.
+priv fn Session.give_up(mut s: Session, why: Broken) fails { Broken } {
+    s.broken = .Some(why)
+    s.go_away(.Protocol)
+    fail why
+}
+
+priv fn u32_at(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() << 24 | bytes[at + 1].to_u32() << 16 | bytes[at + 2].to_u32() << 8 | bytes[at + 3].to_u32()
+}

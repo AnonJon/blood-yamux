@@ -1,0 +1,445 @@
+/// `yamux` over TCP, one blocking call at a time.
+///
+/// Everything happens inside your calls: each one also sends what's waiting, takes in what has
+/// arrived on any stream, and answers pings. Between calls nothing moves.
+namespace yamux.tcp
+
+@derive(Copy)
+pub struct Options {
+    pub session: yamux.Config = yamux.Config {},
+    /// Ping the peer after hearing nothing for this long. `.None` never does.
+    pub ping_after: Option<std.time.Duration> = .Some(std.time.Duration { ns: 30000000000 }),
+    /// How long the peer may take to answer that ping, or to take bytes sent to it, before the
+    /// connection is `Silent`. It also limits `connect` and `close`.
+    pub patience: std.time.Duration = std.time.Duration { ns: 10000000000 },
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// The call's time ran out. The connection still works. `written` is how much a `write` had
+    /// taken, and 0 for other calls.
+    TimedOut { written: u64 },
+    /// The peer reset this stream.
+    Reset,
+    BadStream { why: yamux.BadStream },
+    CantOpen { why: yamux.CantOpen },
+    /// The peer closed the connection, or dropped it.
+    Closed,
+    /// The peer stopped answering or stopped taking bytes.
+    Silent,
+    /// The peer broke the protocol.
+    Broken { why: yamux.Broken },
+    /// The system reported an error on the connection.
+    Io { kind: std.sys.IoKind },
+}
+
+/// How much is received, or cut from a `write`, at a time.
+priv const CHUNK: u64 = 65536
+
+/// With this much waiting to be sent, nothing more is received. Only a peer that sends without
+/// receiving gets there, and what it sends could otherwise make the replies grow without end.
+priv const BACKLOG: u64 = 1048576
+
+/// A connection. Release it with `close`.
+pub linear struct Conn {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    /// What `poller` is watching for.
+    priv watching: std.sys.Interest,
+    priv session: yamux.Session,
+    priv events: Vec<yamux.Event>,
+    priv ping_after: Option<u64>,
+    priv patience: u64,
+    /// When bytes last arrived.
+    priv heard: u64,
+    /// When the unanswered ping was sent.
+    priv pinged: Option<u64> = .None,
+    /// Since when bytes have been waiting without the socket taking any.
+    priv stuck: Option<u64> = .None,
+    /// Sending failed. What the peer sent before that can still be received.
+    priv unsendable: Option<Error> = .None,
+    /// The connection is over, and why.
+    priv lost: Option<Error> = .None,
+}
+
+/// Dials `addr`, waiting up to `options.patience`.
+pub fn connect(addr: std.sys.SocketAddr, options: Options) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let ns = span(options.patience)
+    let limit = std.os.Timespec { sec: (ns / 1000000000).to_i64(), nsec: (ns % 1000000000).to_i64() }
+    let fd = std.sys.Net.connect(addr, .Some(limit))?
+    from_fd(move fd, .Client, options)?
+}
+
+/// Waits for the next connection on a listening socket.
+pub fn accept(listener: std.os.Fd, options: Options) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    from_fd(move fd, .Server, options)?
+}
+
+/// Takes over a connected socket. The two ends must be on different sides.
+pub fn from_fd(move fd: std.os.Fd, side: yamux.Side, options: Options) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer close_poller(mut poller)
+    let watching = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, watching)?
+    Conn {
+        fd: move fd,
+        poller: move poller,
+        watching,
+        session: yamux.Session.with_config(side, options.session),
+        events: [],
+        ping_after: if options.ping_after is .Some(d) { .Some(span(d)) } else { .None },
+        patience: span(options.patience),
+        heard: std.sys.Clock.now(),
+    }
+}
+
+/// Opens a stream and returns its id. It can be written to at once.
+pub fn Conn.open_stream(mut c: Conn) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.turn(NOW)
+    c.check()?
+    let id = try { c.session.open()? } catch {
+        yamux.CantOpen.GoingAway => { fail .CantOpen(yamux.CantOpen.GoingAway) },
+        yamux.CantOpen.Broken => { fail .CantOpen(yamux.CantOpen.Broken) },
+        yamux.CantOpen.OutOfIds => { fail .CantOpen(yamux.CantOpen.OutOfIds) },
+    }
+    c.push()
+    id
+}
+
+/// Waits for the peer to open a stream and returns its id.
+pub fn Conn.accept_stream(mut c: Conn, within: Option<std.time.Duration>) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let timer = Timer.start(within)
+    c.turn(NOW)
+    loop {
+        for i in 0..c.events.len() {
+            if c.events[i] is .Opened(id) {
+                c.unqueue(.Opened(id))
+                return id
+            }
+        }
+        c.wait_more(mut timer, 0)?
+    }
+}
+
+/// Waits for something to happen on any stream. Use it to handle many streams at once, with a
+/// `within` of zero for the other calls so that none of them waits.
+///
+/// Things that another call has already told you about are left out.
+pub fn Conn.next_event(mut c: Conn, within: Option<std.time.Duration>) -> yamux.Event needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let timer = Timer.start(within)
+    c.turn(NOW)
+    loop {
+        while c.events.len() > 0 {
+            let event = c.events[0]
+            c.unqueue(event)
+            // Its data may have been read since.
+            if event is .Readable(id) && (c.session.unread(id) ?? 0) == 0 { continue }
+            return event
+        }
+        c.wait_more(mut timer, 0)?
+    }
+}
+
+/// Moves up to `max` bytes to the end of `into`, waiting until there is at least one, and returns
+/// how many. 0 means the peer has finished.
+pub fn Conn.read(mut c: Conn, stream: u32, mut into: std.bytes.Bytes, max: u64, within: Option<std.time.Duration>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if max == 0 { return 0 }
+    let timer = Timer.start(within)
+    c.turn(NOW)
+    loop {
+        let ended = try { c.session.at_end(stream)? } catch {
+            // Once both sides have finished, the stream is gone but its end may not have been told.
+            yamux.BadStream.Missing | yamux.BadStream.Finished => {
+                if !c.events.contains(yamux.Event.Finished(stream)) { fail c.missing(stream) }
+                true
+            },
+        }
+        if ended {
+            c.unqueue(.Finished(stream))
+            return 0
+        }
+        let n = c.session.read(stream, mut into, max) ?? 0
+        if n > 0 {
+            c.collect()
+            c.push()
+            return n
+        }
+        c.wait_more(mut timer, 0)?
+    }
+}
+
+/// Sends all of `bytes`, waiting whenever the peer has no room for more.
+pub fn Conn.write(mut c: Conn, stream: u32, bytes: [u8], within: Option<std.time.Duration>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let timer = Timer.start(within)
+    c.turn(NOW)
+    let done: u64 = 0
+    loop {
+        if c.lost.is_none() && c.session.outgoing().len() < CHUNK {
+            let end = std.num.min(bytes.len(), done + CHUNK)
+            let took = try { c.session.write(stream, bytes[done..end])? } catch {
+                yamux.BadStream.Missing => { fail c.missing(stream) },
+                yamux.BadStream.Finished => { fail .BadStream(yamux.BadStream.Finished) },
+            }
+            done += took
+            c.push()
+            if took > 0 && done < bytes.len() { continue }
+        }
+        if done == bytes.len() && c.lost.is_none() {
+            c.unqueue(.Writable(stream))
+            return
+        }
+        c.wait_more(mut timer, done)?
+    }
+}
+
+/// Ends this side's writing. The peer can still write.
+pub fn Conn.finish(mut c: Conn, stream: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.turn(NOW)
+    c.check()?
+    try { c.session.finish(stream)? } catch {
+        yamux.BadStream.Missing => { fail c.missing(stream) },
+        yamux.BadStream.Finished => { fail .BadStream(yamux.BadStream.Finished) },
+    }
+    c.collect()
+    c.push()
+}
+
+/// Drops a stream at once, in both directions, with any unread data.
+pub fn Conn.reset(mut c: Conn, stream: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.turn(NOW)
+    c.check()?
+    try { c.session.reset(stream)? } catch {
+        yamux.BadStream.Missing | yamux.BadStream.Finished => { fail c.missing(stream) },
+    }
+    c.forget(stream)
+    c.push()
+}
+
+/// Tells the peer that no new streams will be opened or taken. Open ones carry on.
+pub fn Conn.go_away(mut c: Conn, code: yamux.Code) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.turn(NOW)
+    c.check()?
+    c.session.go_away(code)
+    c.push()
+}
+
+/// Sends what is still waiting and closes the connection, waiting up to `patience` for the peer to
+/// take it.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.lost.is_none() {
+        c.session.go_away(.Normal)
+        let until = std.sys.Clock.now() + c.patience
+        while c.lost.is_none() && c.session.outgoing().len() > 0 && std.sys.Clock.now() < until { c.turn(.Some(until)) }
+        // Closing a socket that still has bytes to receive can destroy what was just sent, so the
+        // peer gets to close first.
+        if c.lost.is_none() && c.end_writing() {
+            let ignored = std.bytes.Bytes.new()
+            while c.lost.is_none() && std.sys.Clock.now() < until {
+                ignored.clear()
+                if !c.receive_into(mut ignored) && c.lost.is_none() { c.sleep(until, false) }
+            }
+        }
+    }
+    let Conn { fd, poller, .. } = move c
+    close_poller(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    // There's nothing a caller could do about it.
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+/// Don't wait at all.
+priv const NOW: Option<u64> = .Some(0)
+
+priv const NEVER: u64 = 18446744073709551615
+
+/// The time limit of one call.
+@derive(Copy)
+priv struct Timer { until: Option<u64>, late: bool = false }
+
+priv fn Timer.start(within: Option<std.time.Duration>) -> Timer needs { std.sys.Clock } {
+    Timer { until: if within is .Some(d) { .Some(std.sys.Clock.now() + span(d)) } else { .None } }
+}
+
+/// A duration in nanoseconds, with negative ones as none.
+priv fn span(d: std.time.Duration) -> u64 { std.num.max(d.ns, 0).to_u64() }
+
+/// Fails if the connection is over.
+priv fn Conn.check(c: Conn) fails { Error } {
+    if c.lost is .Some(why) { fail why }
+}
+
+/// Lets the connection make progress, or fails because it's over or the call is out of time.
+priv fn Conn.wait_more(mut c: Conn, mut timer: Timer, written: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.check()?
+    if timer.late { fail .TimedOut { written } }
+    // The caller gets to look once more after the last turn.
+    if timer.until is .Some(until) && std.sys.Clock.now() >= until { timer.late = true }
+    c.turn(timer.until)
+}
+
+/// Sends and receives what it can. If that was nothing, waits for the socket until `until`.
+priv fn Conn.turn(mut c: Conn, until: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.lost.is_some() { return }
+    let waiting = c.session.outgoing().len()
+    c.push()
+    let arrived = c.pull()
+    c.push()
+    // Sending can be what the caller was waiting for: a `write` goes on once there's less to send.
+    if c.lost.is_some() || arrived || c.session.outgoing().len() < waiting { return }
+    if c.unsendable is .Some(why) {
+        c.lost = .Some(why)
+        return
+    }
+    let now = std.sys.Clock.now()
+    // The first moment at which there is something to do even if the socket stays quiet.
+    let wake = until ?? NEVER
+    if c.stuck is .Some(since) { wake = std.num.min(wake, since + c.patience) }
+    if c.pinged is .Some(since) {
+        wake = std.num.min(wake, since + c.patience)
+    } else if c.ping_after is .Some(quiet) {
+        if now - c.heard >= quiet {
+            let _ = c.session.ping()
+            c.pinged = .Some(now)
+            c.push()
+            return
+        }
+        wake = std.num.min(wake, c.heard + quiet)
+    }
+    if c.overdue(c.stuck, now) || c.overdue(c.pinged, now) {
+        c.lost = .Some(.Silent)
+        return
+    }
+    if now < wake { c.sleep(wake, c.session.outgoing().len() > 0) }
+}
+
+priv fn Conn.overdue(c: Conn, since: Option<u64>, now: u64) -> bool {
+    if since is .Some(t) { now - t >= c.patience } else { false }
+}
+
+/// Waits until there's something to receive, or the socket takes bytes if `sending`, or `until`.
+priv fn Conn.sleep(mut c: Conn, until: u64, sending: bool) needs { std.sys.Poll, std.sys.Clock } {
+    let want = std.sys.Interest.empty()
+    if c.receiving() { want = want.with(.Readable) }
+    if sending { want = want.with(.Writable) }
+    let now = std.sys.Clock.now()
+    if now >= until { return }
+    let limit: Option<u64> = if until == NEVER { .None } else { .Some(until - now) }
+    let ready: Vec<std.sys.PollEvent> = []
+    try {
+        if want != c.watching {
+            std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 0 }, want)?
+            c.watching = want
+        }
+        let _ = std.sys.Poll.wait(mut c.poller, mut ready, limit)?
+    } catch {
+        std.sys.IoError { kind, .. } => { c.lost = .Some(.Io(kind)) },
+    }
+}
+
+priv fn Conn.receiving(c: Conn) -> bool { c.unsendable.is_some() || c.session.outgoing().len() < BACKLOG }
+
+/// Sends as much as the socket takes.
+priv fn Conn.push(mut c: Conn) needs { std.sys.Net, std.sys.Clock } {
+    if c.unsendable.is_some() || c.lost.is_some() { return }
+    let moved = false
+    while c.session.outgoing().len() > 0 {
+        let n = try { std.sys.Net.send_vectored2(c.fd, c.session.outgoing(), [])? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock {
+                    c.unsendable = .Some(ending(kind))
+                }
+                0
+            },
+        }
+        if n == 0 { break }
+        c.session.sent(n)
+        moved = true
+    }
+    if c.session.outgoing().len() == 0 {
+        c.stuck = .None
+    } else if moved || c.stuck.is_none() {
+        c.stuck = .Some(std.sys.Clock.now())
+    }
+}
+
+/// Takes in what has arrived, up to a chunk. False if there was nothing.
+priv fn Conn.pull(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if !c.receiving() { return false }
+    let bytes = std.bytes.Bytes.new()
+    if !c.receive_into(mut bytes) { return false }
+    c.heard = std.sys.Clock.now()
+    c.pinged = .None
+    let bad: Option<yamux.Broken> = (try c.session.receive(bytes)).err()
+    c.collect()
+    if bad is .Some(why) {
+        // Tell the peer why, if the socket will take it.
+        c.push()
+        c.lost = .Some(.Broken(why))
+    }
+    true
+}
+
+/// One receive from the socket. False if there was nothing or the connection is over.
+priv fn Conn.receive_into(mut c: Conn, mut bytes: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let n = try { std.sys.Net.recv_upto(c.fd, mut bytes, CHUNK)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .WouldBlock { c.lost = .Some(ending(kind)) }
+            return false
+        },
+    }
+    if n == 0 { c.lost = .Some(.Closed) }
+    n > 0
+}
+
+/// What a failed send or receive means. A peer that closes while bytes are on their way to it shows up
+/// as a reset or a broken pipe.
+priv fn ending(kind: std.sys.IoKind) -> Error {
+    if kind == .BrokenPipe || kind == std.sys.io_of(std.os.ECONNRESET, "").kind { .Closed } else { .Io(kind) }
+}
+
+/// Tells the peer there's nothing more to come. False if that failed.
+priv fn Conn.end_writing(c: Conn) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.shutdown_write(c.fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Moves the session's events to `events`, which stays small however long nobody looks: it never
+/// has the same event twice, or anything about a stream that came and went unseen.
+priv fn Conn.collect(mut c: Conn) {
+    while c.session.next_event() is .Some(event) {
+        if event is .Pong(_) || c.events.contains(event) { continue }
+        if event is .Reset(id) {
+            let unseen = c.events.contains(yamux.Event.Opened(id))
+            c.forget(id)
+            if unseen { continue }
+        }
+        if event is .GoAway(_) { c.events.retain { e => !(e is .GoAway(_)) } }
+        c.events.push(event)
+    }
+}
+
+priv fn Conn.unqueue(mut c: Conn, event: yamux.Event) { c.events.retain { e => e != event } }
+
+/// Drops every queued event of a stream.
+priv fn Conn.forget(mut c: Conn, stream: u32) {
+    c.events.retain { e =>
+        match e {
+            .Opened(id) | .Readable(id) | .Writable(id) | .Finished(id) | .Reset(id) => id != stream,
+            .Pong(_) | .GoAway(_) => true,
+        }
+    }
+}
+
+/// Why a stream isn't there.
+priv fn Conn.missing(mut c: Conn, stream: u32) -> Error {
+    if c.events.contains(yamux.Event.Reset(stream)) {
+        c.unqueue(.Reset(stream))
+        return .Reset
+    }
+    .BadStream(yamux.BadStream.Missing)
+}

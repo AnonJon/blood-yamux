@@ -1,0 +1,8 @@
+/// `yamux.tcp`: `yamux` over a TCP connection, with timeouts and keep-alive pings.
+Package {
+    name: "yamux.tcp"
+    version: "0.1.0"
+    deps: [Dep { name: "yamux", caps: [] }]
+    caps: [.Net, .Clock]
+    test_caps: [.Net, .Clock, .Scheduler]
+}

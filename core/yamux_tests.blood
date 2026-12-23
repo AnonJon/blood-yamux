@@ -1,0 +1,402 @@
+namespace yamux
+
+/// Moves everything `a` has to send into `b`, `step` bytes at a time.
+priv fn pass(mut a: Session, mut b: Session, step: u64) fails { Broken } {
+    while a.outgoing().len() > 0 {
+        let n = std.num.min(step, a.outgoing().len())
+        b.receive(a.outgoing()[..n])?
+        a.sent(n)
+    }
+}
+
+/// Passes bytes both ways until neither side has any.
+priv fn sync(mut a: Session, mut b: Session) fails { Broken } {
+    while a.outgoing().len() + b.outgoing().len() > 0 {
+        pass(mut a, mut b, 1000)?
+        pass(mut b, mut a, 1000)?
+    }
+}
+
+priv fn events(mut s: Session) -> Vec<Event> {
+    let all: Vec<Event> = []
+    while s.next_event() is .Some(e) { all.push(e) }
+    all
+}
+
+priv fn read_text(mut s: Session, stream: u32) -> str fails { BadStream, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = s.read(stream, mut out, 1000000)?
+    out.to_str()?
+}
+
+priv fn drain(mut s: Session) -> Vec<u8> {
+    let bytes = std.slice.to_vec(s.outgoing())
+    s.sent(bytes.len())
+    bytes
+}
+
+priv fn frame(kind: u8, flags: u8, id: u8, length: u32) -> Vec<u8> {
+    let out: Vec<u8> = [0, kind, 0, flags, 0, 0, 0, id]
+    out.push_u32_be(length)
+    out
+}
+
+/// How a fresh server refuses `bytes`.
+priv fn refusal(bytes: [u8]) -> Option<Broken> {
+    let s = Session.server()
+    let _ = try s.receive(bytes)
+    s.broken
+}
+
+test "frames are laid out as the spec says" {
+    let c = Session.client()
+    let id = c.open()?
+    assert id == 1
+    assert drain(mut c) == [0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert c.write(id, "hi")? == 2
+    assert drain(mut c) == [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 'h', 'i']
+    c.finish(id)?
+    assert drain(mut c) == [0, 1, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0]
+    c.reset(id)?
+    assert drain(mut c) == [0, 1, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0]
+    let _ = c.ping()
+    assert c.ping() == 1
+    assert drain(mut c)[12..] == [0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
+    c.go_away(.Internal)
+    assert drain(mut c) == [0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+    let s = Session.server()
+    assert s.open()? == 2
+}
+
+test "a request and its reply" {
+    let (c, s) = (Session.client(), Session.server())
+    let id = c.open()?
+    let _ = c.write(id, "ping")?
+    c.finish(id)?
+    sync(mut c, mut s)?
+    assert events(mut s) == [Event.Opened(id), .Readable(id)]
+    assert s.unread(id)? == 4 && !s.at_end(id)?
+    assert read_text(mut s, id)? == "ping"
+    // The end is reported only once the data before it is read.
+    assert s.at_end(id)? && s.unread(id)? == 0
+    assert events(mut s) == [Event.Finished(id)]
+    let _ = s.write(id, "pong")?
+    s.finish(id)?
+    assert s.open_streams() == 0
+    sync(mut c, mut s)?
+    assert events(mut c) == [Event.Readable(id)]
+    assert read_text(mut c, id)? == "pong"
+    assert events(mut c) == [Event.Finished(id)]
+    assert c.open_streams() == 0
+}
+
+test "streams do not mix" {
+    let (c, s) = (Session.client(), Session.server())
+    let (a, b) = (c.open()?, s.open()?)
+    let _ = c.write(a, "a1")?
+    let _ = s.write(b, "b1")?
+    let _ = c.write(a, "a2")?
+    sync(mut c, mut s)?
+    assert read_text(mut s, a)? == "a1a2"
+    assert read_text(mut c, b)? == "b1"
+}
+
+test "a write stops at the window and resumes when it is read" {
+    let (c, s) = (Session.client(), Session.server())
+    let id = c.open()?
+    let big: Vec<u8> = ['x' for _ in 0..INITIAL_WINDOW + 10]
+    assert c.write(id, big)? == INITIAL_WINDOW
+    assert c.write(id, big)? == 0
+    sync(mut c, mut s)?
+    assert events(mut c) == []
+    let into = std.bytes.Bytes.new()
+    // Less than half the window is not worth a frame.
+    assert s.read(id, mut into, INITIAL_WINDOW / 2 - 1)? == INITIAL_WINDOW / 2 - 1
+    assert s.outgoing().len() == 0
+    assert s.read(id, mut into, 1)? == 1
+    sync(mut c, mut s)?
+    assert events(mut c) == [Event.Writable(id)]
+    assert c.write(id, big)? == INITIAL_WINDOW / 2
+}
+
+test "a larger window is announced when a stream opens" {
+    let c = Session.with_config(.Client, Config { window: INITIAL_WINDOW * 2 })
+    let s = Session.with_config(.Server, Config { window: INITIAL_WINDOW * 3 })
+    let id = c.open()?
+    sync(mut c, mut s)?
+    let big: Vec<u8> = ['x' for _ in 0..INITIAL_WINDOW * 4]
+    assert c.write(id, big)? == INITIAL_WINDOW * 3
+    assert s.write(id, big)? == INITIAL_WINDOW * 2
+    sync(mut c, mut s)?
+    // A window below the protocol's minimum is raised to it.
+    assert Session.with_config(.Client, Config { window: 1 }).window == INITIAL_WINDOW
+}
+
+test "reading during a frame does not grant too much" {
+    let s = Session.server()
+    s.receive(frame(DATA, 1, 1, 262144))?
+    let part: Vec<u8> = ['x' for _ in 0..200000]
+    s.receive(part)?
+    let _ = drain(mut s)
+    let into = std.bytes.Bytes.new()
+    assert s.read(1, mut into, 1000000)? == 200000
+    // 200000 were freed; the other 62144 are still on their way.
+    assert drain(mut s) == frame(WINDOW, 0, 1, 200000)
+    s.receive(part[..62144])?
+    s.receive(frame(DATA, 0, 1, 200000))?
+    s.receive(part)?
+    assert s.read(1, mut into, 1000000)? == 262144
+}
+
+test "reset drops a stream on both sides" {
+    let (c, s) = (Session.client(), Session.server())
+    let id = c.open()?
+    let _ = c.write(id, "lost")?
+    pass(mut c, mut s, 1000)?
+    s.reset(id)?
+    // This is on its way when the reset arrives, and is skipped.
+    let _ = c.write(id, "late")?
+    sync(mut c, mut s)?
+    assert events(mut c) == [Event.Reset(id)]
+    assert events(mut s) == [Event.Opened(id)]
+    assert c.open_streams() + s.open_streams() == 0
+    assert (try c.write(id, "x")) == .Err(BadStream.Missing)
+    let next = c.open()?
+    let _ = c.write(next, "ok")?
+    sync(mut c, mut s)?
+    assert read_text(mut s, next)? == "ok"
+}
+
+test "a finished side can still read" {
+    let (c, s) = (Session.client(), Session.server())
+    let id = c.open()?
+    c.finish(id)?
+    assert (try c.write(id, "x")) == .Err(BadStream.Finished)
+    assert (try c.finish(id)).err() == .Some(BadStream.Finished)
+    sync(mut c, mut s)?
+    assert events(mut s) == [Event.Opened(id), .Finished(id)]
+    let _ = s.write(id, "still here")?
+    sync(mut c, mut s)?
+    assert read_text(mut c, id)? == "still here"
+}
+
+test "streams past the limit are reset" {
+    let c = Session.client()
+    let s = Session.with_config(.Server, Config { max_streams: 2 })
+    let ids = [c.open()?, c.open()?, c.open()?]
+    let _ = c.write(ids[2], "refused")?
+    sync(mut c, mut s)?
+    assert events(mut c) == [Event.Reset(ids[2])]
+    assert events(mut s) == [Event.Opened(ids[0]), .Opened(ids[1])]
+    // Its own streams don't count, and a closed one makes room.
+    let _ = s.open()?
+    c.reset(ids[0])?
+    let again = c.open()?
+    sync(mut c, mut s)?
+    assert events(mut s) == [Event.Reset(ids[0]), .Opened(again)]
+}
+
+test "going away stops new streams only" {
+    let (c, s) = (Session.client(), Session.server())
+    let id = c.open()?
+    sync(mut c, mut s)?
+    s.go_away(.Normal)
+    // Opened before the client heard.
+    let late = c.open()?
+    sync(mut c, mut s)?
+    assert events(mut c) == [Event.GoAway(.Normal), .Reset(late)]
+    assert (try c.open()) == .Err(CantOpen.GoingAway)
+    assert (try s.open()) == .Err(CantOpen.GoingAway)
+    let _ = c.write(id, "carry on")?
+    sync(mut c, mut s)?
+    assert read_text(mut s, id)? == "carry on"
+}
+
+test "ping is answered with its value" {
+    let (c, s) = (Session.client(), Session.server())
+    let _ = c.ping()
+    let value = c.ping()
+    sync(mut c, mut s)?
+    assert events(mut c) == [Event.Pong(0), .Pong(value)]
+    assert events(mut s) == []
+}
+
+test "a peer that breaks the protocol is refused" {
+    assert refusal([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == .Some(Broken.Version(1))
+    assert refusal(frame(4, 0, 0, 0)) == .Some(Broken.Kind(4))
+    assert refusal(frame(WINDOW, 1, 0, 0)) == .Some(Broken.BadId(0))
+    assert refusal(frame(WINDOW, 1, 2, 0)) == .Some(Broken.BadId(2))
+    assert refusal(frame(DATA, 1, 1, 262145)) == .Some(Broken.Window(1))
+    let twice = frame(WINDOW, 1, 1, 0)
+    twice.push_bytes(frame(WINDOW, 1, 1, 0))
+    assert refusal(twice) == .Some(Broken.Duplicate(1))
+    let huge = frame(WINDOW, 1, 1, 0)
+    huge.push_bytes(frame(WINDOW, 0, 1, 4294967295))
+    assert refusal(huge) == .Some(Broken.Window(1))
+}
+
+test "a broken session says why and stays broken" {
+    let s = Session.server()
+    assert (try s.receive(frame(9, 0, 0, 0))).err() == .Some(Broken.Kind(9))
+    assert drain(mut s) == frame(GO_AWAY, 0, 0, 1)
+    assert (try s.receive(frame(PING, 1, 0, 0))).err() == .Some(Broken.Kind(9))
+    assert (try s.open()) == .Err(CantOpen.Broken)
+}
+
+test "data after the end resets the stream" {
+    let s = Session.server()
+    s.receive(frame(WINDOW, 5, 1, 0))?
+    s.receive(frame(DATA, 0, 1, 2))?
+    s.receive("hi")?
+    assert events(mut s) == [Event.Opened(1), .Finished(1), .Reset(1)]
+}
+
+test "frames for unknown streams are skipped" {
+    let s = Session.server()
+    s.receive(frame(DATA, 0, 7, 3))?
+    s.receive("abc")?
+    s.receive(frame(WINDOW, 4, 7, 10))?
+    s.receive(frame(WINDOW, 8, 7, 0))?
+    assert events(mut s) == []
+    assert s.outgoing().len() == 0
+}
+
+test "a stream opened during a skipped frame does not get its data" {
+    let s = Session.server()
+    s.receive(frame(DATA, 4, 2, 4))?
+    s.receive("ab")?
+    let id = s.open()?
+    assert id == 2
+    s.receive("cd")?
+    assert events(mut s) == []
+    assert read_text(mut s, id)? == ""
+}
+
+test "data can come with the frames that open and end a stream" {
+    let s = Session.server()
+    s.receive(frame(DATA, 5, 1, 2))?
+    s.receive("hi")?
+    assert events(mut s) == [Event.Opened(1), .Readable(1)]
+    assert read_text(mut s, 1)? == "hi"
+    assert events(mut s) == [Event.Finished(1)]
+}
+
+test "ids run out rather than repeat" {
+    let c = Session.client()
+    c.next_id = 4294967295
+    assert c.open()? == 4294967295
+    assert (try c.open()) == .Err(CantOpen.OutOfIds)
+}
+
+// Randomized tests.
+@overflow(wrap)
+priv fn next(mut state: u64, below: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % below
+}
+
+/// What the test expects of one direction of one stream.
+@derive(Copy)
+priv struct Flow { stream: u32, from_client: bool, wrote: u64 = 0, got: u64 = 0, ended: bool = false, saw_end: bool = false }
+
+/// Byte `i` of a flow, so that anything lost, repeated or mixed up shows.
+@overflow(wrap)
+priv fn byte_at(f: Flow, i: u64) -> u8 {
+    ((i * 31 + (i >> 8) * 7 + f.stream.to_u64() * 101 + if f.from_client { 1 } else { 0 }) & 255).to_u8()
+}
+
+priv fn check_side(mut me: Session, i_am_client: bool, mut flows: Vec<Flow>, mut state: u64) needs { std.test.Asserts } {
+    while me.next_event() is .Some(e) {
+        if e is .Finished(id) {
+            for f in mut flows {
+                if f.stream == id && f.from_client != i_am_client {
+                    assert f.ended && f.got == f.wrote
+                    f.saw_end = true
+                }
+            }
+        }
+        assert !(e is .Reset(_))
+    }
+    for f in mut flows {
+        if f.from_client == i_am_client || f.saw_end || next(mut state, 3) == 0 { continue }
+        let into = std.bytes.Bytes.new()
+        let max = 1 + next(mut state, 100000)
+        let n = try { me.read(f.stream, mut into, max)? } catch { BadStream.Missing | BadStream.Finished => 0 }
+        let bytes = into.view_of()
+        let good = true
+        for i in 0..n { good = good && bytes[i] == byte_at(f, f.got + i) }
+        assert good
+        f.got += n
+    }
+}
+
+test "random traffic arrives whole, in order and on its own stream" (seed: u64) {
+    let state = seed
+    let (c, s) = (
+        Session.with_config(.Client, Config { window: INITIAL_WINDOW + next(mut state, 300000) }),
+        Session.with_config(.Server, Config { window: INITIAL_WINDOW + next(mut state, 300000) }),
+    )
+    let flows: Vec<Flow> = []
+    for _ in 0..6 {
+        let id = if next(mut state, 2) == 0 { c.open()? } else { s.open()? }
+        flows.push(Flow { stream: id, from_client: true })
+        flows.push(Flow { stream: id, from_client: false })
+    }
+    sync(mut c, mut s)?
+    for round in 0..400 {
+        let closing = round >= 200
+        for f in mut flows {
+            if f.ended || next(mut state, 3) == 0 { continue }
+            if closing && next(mut state, 4) == 0 {
+                if f.from_client { c.finish(f.stream)? } else { s.finish(f.stream)? }
+                f.ended = true
+                continue
+            }
+            let len = next(mut state, if next(mut state, 8) == 0 { 400000 } else { 3000 })
+            let bytes = [byte_at(f, f.wrote + i) for i in 0..len]
+            f.wrote += if f.from_client { c.write(f.stream, bytes)? } else { s.write(f.stream, bytes)? }
+        }
+        // Deliver part of what's waiting, cut anywhere.
+        let n = next(mut state, c.outgoing().len() + 1)
+        s.receive(c.outgoing()[..n])?
+        c.sent(n)
+        let m = next(mut state, s.outgoing().len() + 1)
+        c.receive(s.outgoing()[..m])?
+        s.sent(m)
+        check_side(mut c, true, mut flows, mut state)
+        check_side(mut s, false, mut flows, mut state)
+    }
+    for _ in 0..60 {
+        sync(mut c, mut s)?
+        check_side(mut c, true, mut flows, mut state)
+        check_side(mut s, false, mut flows, mut state)
+    }
+    for f in flows { assert f.ended && f.saw_end && f.got == f.wrote }
+    assert c.open_streams() + s.open_streams() == 0
+}
+
+test "hostile frames never trap or exceed the limits" (seed: u64) {
+    let state = seed
+    for _ in 0..300 {
+        let s = Session.with_config(.Server, Config { max_streams: 3 })
+        let into = std.bytes.Bytes.new()
+        for _ in 0..60 {
+            let kind = if next(mut state, 30) == 0 { next(mut state, 256) } else { next(mut state, 4) }
+            let lengths: [u32; 7] = [0, 1, 5, 100, 262144, 262145, 4294967295]
+            let length = lengths[next(mut state, 7)]
+            let bytes = frame(kind.to_u8(), next(mut state, 16).to_u8(), next(mut state, 9).to_u8(), length)
+            for _ in 0..next(mut state, 200) { bytes.push(0) }
+            if (try s.receive(bytes)).is_err() { break }
+            if next(mut state, 2) == 0 { let _ = s.next_event() }
+            let id = next(mut state, 9).to_u32()
+            let pick = next(mut state, 8)
+            if pick == 0 { let _ = s.read(id, mut into, next(mut state, 300000)) ?? 0 }
+            if pick == 1 { let _ = s.write(id, bytes) ?? 0 }
+            if pick == 2 { s.finish(id) ?? () }
+            if pick == 3 { s.reset(id) ?? () }
+            if pick == 4 { let _ = s.open() ?? 0 }
+            assert s.theirs <= 3
+            for st in s.streams.values_view() { assert st.unread.bytes.len() - st.unread.head + st.credit <= INITIAL_WINDOW }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+/// Runs `yamux` and `yamux.tcp` against HashiCorp's Go implementation over TCP. See `main.go`.
+Package {
+    name: "interop"
+    entry: "interop.main"
+    deps: [Dep { name: "yamux" }, Dep { name: "yamux.tcp", caps: [.Net, .Clock] }]
+}

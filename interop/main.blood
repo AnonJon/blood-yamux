@@ -1,0 +1,203 @@
+namespace interop
+
+/// What went wrong, for the exit message.
+struct Failed { why: str }
+
+/// `interop dial PORT` sends data to an echo server and checks what comes back.
+/// `interop serve` prints the port it listens on, takes one connection and echoes every stream.
+/// `interop tcp-dial PORT` and `interop tcp-serve` do the same with `yamux.tcp`.
+/// `interop tcp-idle PORT` keeps a quiet connection open for two seconds.
+pub fn main() needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, yamux.Broken, yamux.BadStream, yamux.CantOpen, yamux.tcp.Error, Failed } {
+    let args = std.os.args()
+    if args.len() == 2 && (args[0] == "tcp-dial" || args[0] == "tcp-idle") {
+        let addr = std.sys.SocketAddr.localhost((std.num.parse_u64(args[1]) ?? 0).to_u16())
+        // Pings far more often than anyone should, to have some cross the data.
+        let c = yamux.tcp.connect(addr, yamux.tcp.Options { ping_after: .Some(std.time.millis(5)) })?
+        defer yamux.tcp.Conn.close(move c)
+        if args[0] == "tcp-idle" { return tcp_idle(mut c)? }
+        return tcp_dial(mut c)?
+    }
+    if args.len() == 1 && args[0] == "tcp-serve" {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out("${std.sys.Net.local_port(listener)?}\n")?
+        let c = yamux.tcp.accept(listener, yamux.tcp.Options {})?
+        defer yamux.tcp.Conn.close(move c)
+        return tcp_serve(mut c)?
+    }
+    if args.len() == 2 && args[0] == "dial" {
+        let port = (std.num.parse_u64(args[1]) ?? 0).to_u16()
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        return dial(fd)?
+    }
+    if args.len() == 1 && args[0] == "serve" {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out("${std.sys.Net.local_port(listener)?}\n")?
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        return serve(fd)?
+    }
+    fail Failed { why: "usage: interop [tcp-]dial PORT | [tcp-]serve | tcp-idle PORT" }
+}
+
+/// Sends what's waiting, then takes in what arrives. False once the peer has closed.
+fn exchange(fd: std.os.Fd, mut s: yamux.Session) -> bool needs { std.sys.Net } fails { std.sys.IoError, yamux.Broken } {
+    std.sys.Net.send(fd, s.outgoing())?
+    s.sent(s.outgoing().len())
+    let arrived = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(fd, mut arrived, 65536)? == 0 { return false }
+    s.receive(arrived)?
+    true
+}
+
+/// One stream's data on its way out.
+struct Outbox { stream: u32, bytes: std.bytes.Bytes, at: u64 = 0, ending: bool = false, done: bool = false }
+
+fn Outbox.flush(mut o: Outbox, mut s: yamux.Session) fails { yamux.BadStream } {
+    if o.done { return }
+    o.at += s.write(o.stream, o.bytes.view_of()[o.at..])?
+    if o.ending && o.at == o.bytes.len() {
+        s.finish(o.stream)?
+        o.done = true
+    }
+}
+
+fn find(all: Vec<Outbox>, stream: u32) -> u64 {
+    for i in 0..all.len() { if all[i].stream == stream { return i } }
+    all.len()
+}
+
+@overflow(wrap)
+fn pattern(stream: u32, i: u64) -> u8 { ((i * 31 + (i >> 8) * 7 + stream.to_u64() * 101) & 255).to_u8() }
+
+fn dial(fd: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, yamux.Broken, yamux.BadStream, yamux.CantOpen, Failed } {
+    let s = yamux.Session.with_config(.Client, yamux.Config { window: 1000000 })
+    let sizes: Vec<u64> = [0, 1, 11, 12, 13, 65536, 262143, 262144, 262145, 3000000]
+    let boxes: Vec<Outbox> = []
+    let back: Vec<std.bytes.Bytes> = []
+    for size in sizes {
+        let stream = s.open()?
+        let bytes = std.bytes.Bytes.from_vec([pattern(stream, i) for i in 0..size])
+        boxes.push(Outbox { stream, bytes: move bytes, ending: true })
+        back.push(std.bytes.Bytes.new())
+    }
+    for o in mut boxes { o.flush(mut s)? }
+    let ping = s.ping()
+    let (ended, ponged): (u64, bool) = (0, false)
+    while ended < boxes.len() || !ponged {
+        if !exchange(fd, mut s)? { fail Failed { why: "the peer closed early" } }
+        while s.next_event() is .Some(event) {
+            match event {
+                .Readable(id) => { let _ = s.read(id, mut back[find(boxes, id)], 1 << 30)? },
+                .Writable(id) => { boxes[find(boxes, id)].flush(mut s)? },
+                .Finished(_) => { ended += 1 },
+                .Pong(value) => { ponged = value == ping },
+                .Opened(_) | .Reset(_) | .GoAway(_) => { fail Failed { why: "unexpected event" } },
+            }
+        }
+    }
+    for i in 0..boxes.len() {
+        if back[i].view_of() != boxes[i].bytes.view_of() { fail Failed { why: "stream $i came back changed" } }
+    }
+    if s.open_streams() != 0 { fail Failed { why: "streams were left open" } }
+    s.go_away(.Normal)
+    std.sys.Net.send(fd, s.outgoing())?
+    std.sys.Stdio.write_out("blood client: ${boxes.len()} streams came back whole\n")?
+}
+
+fn serve(fd: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, yamux.Broken, yamux.BadStream, Failed } {
+    let s = yamux.Session.server()
+    let boxes: Vec<Outbox> = []
+    let away = false
+    while exchange(fd, mut s)? {
+        while s.next_event() is .Some(event) {
+            match event {
+                .Opened(stream) => boxes.push(Outbox { stream, bytes: std.bytes.Bytes.new() }),
+                .Readable(id) => {
+                    let i = find(boxes, id)
+                    let _ = s.read(id, mut boxes[i].bytes, 1 << 30)?
+                    // The Go side sends this to ask for a reset.
+                    if boxes[i].bytes.len() == 8 && std.text.from_utf8_lossy(boxes[i].bytes.view_of()) == "reset me" {
+                        s.reset(id)?
+                        continue
+                    }
+                    boxes[i].flush(mut s)?
+                },
+                .Writable(id) => { boxes[find(boxes, id)].flush(mut s)? },
+                .Finished(id) => {
+                    let i = find(boxes, id)
+                    boxes[i].ending = true
+                    boxes[i].flush(mut s)?
+                },
+                .GoAway(code) => { away = code == yamux.Code.Normal },
+                .Reset(_) | .Pong(_) => {},
+            }
+        }
+    }
+    if !away || s.open_streams() != 0 { fail Failed { why: "the session did not end cleanly" } }
+    std.sys.Stdio.write_out("blood server: echoed ${boxes.len()} streams\n")?
+}
+
+bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+
+/// Writes with a limit so that the echo can be read meanwhile, on two streams at once.
+fn tcp_dial(mut c: yamux.tcp.Conn) needs { Io } fails { std.sys.IoError, yamux.tcp.Error, Failed } {
+    let limit: Option<std.time.Duration> = .Some(std.time.seconds(0))
+    let ids = [c.open_stream()?, c.open_stream()?]
+    let data = [std.bytes.Bytes.from_vec([pattern(ids[k], i) for i in 0..5000000 + k]) for k in 0..2]
+    let back = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let sent: Vec<u64> = [0, 0]
+    let ended: Vec<bool> = [false, false]
+    while !ended[0] || !ended[1] {
+        for k in 0..2 {
+            let len = data[k].len()
+            if sent[k] < len {
+                sent[k] += try { c.write(ids[k], data[k].view_of()[sent[k]..], limit)?; len - sent[k] } catch {
+                    yamux.tcp.Error.TimedOut { written } => written,
+                    _ => ?,
+                }
+                if sent[k] == len { c.finish(ids[k])? }
+            }
+            if !ended[k] {
+                ended[k] = try { c.read(ids[k], mut back[k], 1 << 30, .Some(std.time.millis(1)))? == 0 } catch {
+                    yamux.tcp.Error.TimedOut { .. } => false,
+                    _ => ?,
+                }
+            }
+        }
+    }
+    for k in 0..2 { if back[k].view_of() != data[k].view_of() { fail Failed { why: "stream $k came back changed" } } }
+    std.sys.Stdio.write_out("blood tcp client: 2 streams of 5 MB came back whole\n")?
+}
+
+fn tcp_idle(mut c: yamux.tcp.Conn) needs { Io } fails { std.sys.IoError, yamux.tcp.Error, Failed } {
+    let quiet = try { let _ = c.next_event(.Some(std.time.seconds(2)))?; false } catch {
+        yamux.tcp.Error.TimedOut { .. } => true,
+        _ => ?,
+    }
+    if !quiet { fail Failed { why: "something happened on an idle connection" } }
+    std.sys.Stdio.write_out("blood tcp client: idled for 2 s\n")?
+}
+
+/// Echoes one stream after another, each in full before the next.
+fn tcp_serve(mut c: yamux.tcp.Conn) needs { Io } fails { std.sys.IoError, yamux.tcp.Error } {
+    let count: u64 = 0
+    loop {
+        let id = try { c.accept_stream(.None)? } catch {
+            yamux.tcp.Error.Closed => { break },
+            _ => ?,
+        }
+        let part = std.bytes.Bytes.new()
+        while c.read(id, mut part, 1 << 30, .None)? > 0 {
+            // The Go side sends this to ask for a reset.
+            if part.len() == 8 && std.text.from_utf8_lossy(part.view_of()) == "reset me" { break }
+            c.write(id, part, .None)?
+            part.clear()
+        }
+        if part.len() > 0 { c.reset(id)? } else { c.finish(id)? }
+        count += 1
+    }
+    std.sys.Stdio.write_out("blood tcp server: echoed $count streams\n")?
+}

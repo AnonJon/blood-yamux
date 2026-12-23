@@ -1,0 +1,7 @@
+/// `yamux`: many streams over one connection, speaking the protocol of HashiCorp's yamux.
+/// Pure Blood: `caps: []`, no FFI. It does no I/O; the caller moves the bytes.
+Package {
+    name: "yamux"
+    version: "0.1.0"
+    caps: []
+}

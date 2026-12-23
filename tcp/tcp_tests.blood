@@ -1,0 +1,557 @@
+namespace yamux.tcp
+
+// Most of these run on Blood's simulated network, whose clock only moves when something waits, so
+// time limits can be checked to the nanosecond.
+
+priv bundle Io = { std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+priv fn secs(n: i64) -> Option<std.time.Duration> { .Some(std.time.seconds(n)) }
+
+/// A connection and the bare socket at its other end.
+priv fn half(options: Options) -> (Conn, std.os.Fd) needs { Io } fails { std.sys.IoError } {
+    let (a, b) = std.sim.SimNet.pair()?
+    errdefer std.sys.Net.close_quiet(move b)
+    let conn = from_fd(move a, .Client, options)?
+    (move conn, move b)
+}
+
+/// Two ends of one connection.
+priv fn pair(options: Options) -> (Conn, Conn) needs { Io } fails { std.sys.IoError } {
+    let (client, b) = half(options)?
+    let server = try { from_fd(move b, .Server, options)? } catch {
+        e => {
+            Conn.close(move client)
+            fail e
+        },
+    }
+    (move client, move server)
+}
+
+priv fn read_all(mut c: Conn, stream: u32) -> str needs { Io } fails { Error, std.Malformed } {
+    let into = std.bytes.Bytes.new()
+    while c.read(stream, mut into, 1000, secs(5))? > 0 {}
+    into.to_str()?
+}
+
+priv fn why(r: Result<yamux.Event, Error>) -> Option<Error> { r.err() }
+
+test "a request and its reply" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 50000000 })
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let id = c.open_stream()?
+        c.write(id, "ping", .None)?
+        c.finish(id)?
+        assert s.accept_stream(secs(1))? == id
+        assert read_all(mut s, id)? == "ping"
+        s.write(id, "pong", .None)?
+        s.finish(id)?
+        assert read_all(mut c, id)? == "pong"
+        // Nothing is left to report about a stream the calls above have dealt with.
+        assert why(try s.next_event(secs(0))) == .Some(Error.TimedOut(0))
+        assert why(try c.next_event(secs(0))) == .Some(Error.TimedOut(0))
+    }
+}
+
+test "a call gives up exactly when its time runs out, and the connection still works" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let id = c.open_stream()?
+        let into = std.bytes.Bytes.new()
+        let start = std.sys.Clock.now()
+        assert (try c.read(id, mut into, 10, secs(5))) == .Err(Error.TimedOut(0))
+        assert std.sys.Clock.now() - start == 5000000000
+        assert (try c.accept_stream(.Some(std.time.millis(20)))) == .Err(Error.TimedOut(0))
+        assert std.sys.Clock.now() - start == 5020000000
+        // Zero and less don't wait.
+        assert why(try c.next_event(secs(-1))) == .Some(Error.TimedOut(0))
+        assert std.sys.Clock.now() - start == 5020000000
+        assert s.accept_stream(secs(0))? == id
+        s.write(id, "late", .None)?
+        assert c.read(id, mut into, 10, secs(1))? == 4
+    }
+}
+
+test "something that arrives just as the time runs out still counts" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1000000000 })
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let id = c.open_stream()?
+        assert s.accept_stream(secs(1))? == id
+    }
+}
+
+test "a write that runs out of time says how much it wrote" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let id = c.open_stream()?
+        let data: Vec<u8> = ['x' for _ in 0..yamux.INITIAL_WINDOW + 5]
+        assert (try c.write(id, data, secs(1))).err() == .Some(Error.TimedOut(yamux.INITIAL_WINDOW))
+        assert s.accept_stream(secs(0))? == id
+        let into = std.bytes.Bytes.new()
+        while into.len() < yamux.INITIAL_WINDOW { let _ = s.read(id, mut into, 1 << 30, secs(0))? }
+        assert c.next_event(secs(1))? == yamux.Event.Writable(id)
+        c.write(id, data[yamux.INITIAL_WINDOW..], secs(0))?
+        assert s.read(id, mut into, 100, secs(0))? == 5
+    }
+}
+
+test "a silent peer is given up after a ping goes unanswered" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, other) = half(Options {})?
+        defer Conn.close(move c)
+        defer std.sys.Net.close_quiet(move other)
+        let start = std.sys.Clock.now()
+        assert why(try c.next_event(.None)) == .Some(Error.Silent)
+        assert std.sys.Clock.now() - start == 40000000000
+        // It stays that way.
+        assert (try c.open_stream()) == .Err(Error.Silent)
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(other, mut got, 100)? == 12
+        assert std.slice.to_vec(got.view_of()) == [0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+test "a quiet peer that answers is kept" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        for _ in 0..200 {
+            assert why(try c.next_event(secs(5))) == .Some(Error.TimedOut(0))
+            assert why(try s.next_event(secs(0))) == .Some(Error.TimedOut(0))
+        }
+        // Being away for an hour isn't held against a peer that hasn't been asked anything.
+        std.sim.Env.advance(std.time.seconds(3600))
+        assert why(try c.next_event(secs(0))) == .Some(Error.TimedOut(0))
+        assert why(try s.next_event(secs(0))) == .Some(Error.TimedOut(0))
+        // Nor against one that answered meanwhile.
+        std.sim.Env.advance(std.time.seconds(3600))
+        assert why(try c.next_event(secs(0))) == .Some(Error.TimedOut(0))
+        assert c.open_stream()? == 1
+    }
+}
+
+test "a peer that keeps sending is not pinged" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, other) = half(Options {})?
+        defer Conn.close(move c)
+        defer std.sys.Net.close_quiet(move other)
+        for _ in 0..20 {
+            std.sys.Net.send(other, frame(2, 2, 0, 7))?
+            assert why(try c.next_event(secs(20))) == .Some(Error.TimedOut(0))
+        }
+        assert std.sys.Net.readable(other)? == 0
+    }
+}
+
+test "without pings a silent peer is waited for" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, other) = half(Options { ping_after: .None })?
+        defer Conn.close(move c)
+        defer std.sys.Net.close_quiet(move other)
+        assert why(try c.next_event(secs(100000))) == .Some(Error.TimedOut(0))
+    }
+}
+
+test "a cut link is noticed" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.set_net_faults(std.sim.NetFaults { drop_one_in: 1 })
+        let (c, s) = pair(Options { patience: std.time.seconds(3) })?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let id = c.open_stream()?
+        let into = std.bytes.Bytes.new()
+        assert (try c.read(id, mut into, 1, .None)) == .Err(Error.Silent)
+    }
+}
+
+priv fn send_and_close(move c: Conn, size: u64) -> u32 needs { Io } fails { Error } {
+    defer Conn.close(move c)
+    let id = c.open_stream()?
+    let data: Vec<u8> = ['x' for _ in 0..size]
+    c.write(id, data, .None)?
+    c.finish(id)?
+    id
+}
+
+test "what the peer sent before closing can still be read" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, s) = pair(Options { patience: std.time.millis(1) })?
+        defer Conn.close(move s)
+        let id = send_and_close(move c, 200000)?
+        assert s.accept_stream(secs(1))? == id
+        let into = std.bytes.Bytes.new()
+        while s.read(id, mut into, 1000, secs(1))? > 0 {}
+        assert into.len() == 200000
+        assert s.next_event(secs(1))? == yamux.Event.GoAway(yamux.Code.Normal)
+        assert why(try s.next_event(secs(1))) == .Some(Error.Closed)
+        assert (try s.write(id, "x", .None)).err() == .Some(Error.Closed)
+        assert (try s.finish(id)).err() == .Some(Error.Closed)
+    }
+}
+
+test "a reset is reported once, by whichever call meets it" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let into = std.bytes.Bytes.new()
+        let (a, b, d) = (c.open_stream()?, c.open_stream()?, c.open_stream()?)
+        for _ in 0..3 { let _ = s.accept_stream(secs(1))? }
+        s.reset(a)?
+        s.reset(b)?
+        s.reset(d)?
+        assert (try c.read(a, mut into, 1, .None)) == .Err(Error.Reset)
+        assert (try c.read(a, mut into, 1, .None)) == .Err(Error.BadStream(yamux.BadStream.Missing))
+        assert (try c.write(b, "x", .None)).err() == .Some(Error.Reset)
+        assert c.next_event(secs(1))? == yamux.Event.Reset(d)
+        assert (try c.finish(d)).err() == .Some(Error.BadStream(yamux.BadStream.Missing))
+    }
+}
+
+test "finished streams refuse writes and say when they end" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let id = c.open_stream()?
+        c.finish(id)?
+        assert (try c.write(id, "x", .None)).err() == .Some(Error.BadStream(yamux.BadStream.Finished))
+        assert (try c.finish(id)).err() == .Some(Error.BadStream(yamux.BadStream.Finished))
+        let into = std.bytes.Bytes.new()
+        assert s.accept_stream(secs(1))? == id
+        // The end can be asked for again while this side is still open.
+        assert s.read(id, mut into, 1, .None)? == 0
+        assert s.read(id, mut into, 1, .None)? == 0
+    }
+}
+
+test "going away is told, and stops new streams" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        s.go_away(.Internal)?
+        assert c.next_event(secs(1))? == yamux.Event.GoAway(yamux.Code.Internal)
+        assert (try c.open_stream()) == .Err(Error.CantOpen(yamux.CantOpen.GoingAway))
+    }
+}
+
+test "a peer that breaks the protocol is told so" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, other) = half(Options {})?
+        defer Conn.close(move c)
+        defer std.sys.Net.close_quiet(move other)
+        std.sys.Net.send(other, "GET / HTTP/1.1\r\n")?
+        assert why(try c.next_event(.None)) == .Some(Error.Broken(yamux.Broken.Version('G')))
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(other, mut got, 100)? == 12
+        assert std.slice.to_vec(got.view_of()) == [0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    }
+}
+
+priv fn frame(kind: u8, flags: u8, id: u32, length: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_byte(kind)
+    out.push_byte(0)
+    out.push_byte(flags)
+    out.push_u32_be(id)
+    out.push_u32_be(length)
+    out
+}
+
+test "events nobody looks at do not pile up" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        let (c, other) = half(Options {})?
+        defer Conn.close(move c)
+        defer std.sys.Net.close_quiet(move other)
+        let id = c.open_stream()?
+        let into = std.bytes.Bytes.new()
+        for i in 0..2000 {
+            let s: u32 = i.to_u32() * 2 + 2
+            // A stream that comes and goes, an answer to no ping, a go-away and one byte of data.
+            std.sys.Net.send(other, frame(1, 1, s, 0))?
+            std.sys.Net.send(other, frame(1, 8, s, 0))?
+            std.sys.Net.send(other, frame(2, 2, 0, s))?
+            std.sys.Net.send(other, frame(3, 0, 0, s))?
+            std.sys.Net.send(other, frame(0, 0, id, 1))?
+            std.sys.Net.send(other, "x")?
+            assert c.read(id, mut into, 100, secs(1))? == 1
+        }
+        assert c.events.len() <= 2
+    }
+}
+
+test "every socket is closed" {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        for _ in 0..3 {
+            let (c, s) = pair(Options {})?
+            let _ = c.open_stream() ?? 0
+            Conn.close(move c)
+            Conn.close(move s)
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+        assert std.sim.NetCtrl.live_pollers().len() == 0
+    }
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64, below: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % below
+}
+
+priv struct Flow { stream: u32, data: Vec<u8>, sent: u64 = 0, got: std.bytes.Bytes, finished: bool = false, ended: bool = false }
+
+/// One step of sending or receiving `f`, which goes from `from` to `to`.
+priv fn step(mut from: Conn, mut to: Conn, mut f: Flow, mut state: u64) needs { Io } fails { Error } {
+    let wait: Option<std.time.Duration> = .Some(std.time.millis(next(mut state, 3).to_i64()))
+    if next(mut state, 2) == 0 {
+        if f.finished {
+            // Any call sends what's left, and there are no new streams to find.
+            let _ = try { from.accept_stream(secs(0))? } catch {
+                Error.TimedOut { .. } => 0,
+                _ => ?,
+            }
+            return
+        }
+        if f.sent == f.data.len() {
+            from.finish(f.stream)?
+            f.finished = true
+            return
+        }
+        let end = std.num.min(f.data.len(), f.sent + 1 + next(mut state, 150000))
+        f.sent += try { from.write(f.stream, f.data[f.sent..end], wait)?; end - f.sent } catch {
+            Error.TimedOut { written } => written,
+            _ => ?,
+        }
+    } else if !f.ended {
+        let max = 1 + next(mut state, 200000)
+        let n = try { to.read(f.stream, mut f.got, max, wait)? } catch {
+            Error.TimedOut { .. } => { return },
+            _ => ?,
+        }
+        f.ended = n == 0
+    }
+}
+
+priv fn open(flows: Vec<Flow>) -> bool {
+    for f in flows { if !f.ended { return true } }
+    false
+}
+
+test "data survives short sends, delays and spurious wakes" (seed: u64) {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(seed)
+        let state = seed
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let up: Vec<Flow> = []
+        let down: Vec<Flow> = []
+        for i in 0..4 {
+            let id = if i % 2 == 0 { c.open_stream()? } else { s.open_stream()? }
+            let _ = if i % 2 == 0 { s.accept_stream(secs(5))? } else { c.accept_stream(secs(5))? }
+            up.push(Flow { stream: id, data: [next(mut state, 256).to_u8() for _ in 0..next(mut state, 600000)], got: std.bytes.Bytes.new() })
+            down.push(Flow { stream: id, data: [next(mut state, 256).to_u8() for _ in 0..next(mut state, 3000)], got: std.bytes.Bytes.new() })
+        }
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 5, base_delay_ns: 100000, max_jitter_ns: 3000000 })
+        let left: u64 = 200000
+        while left > 0 && (open(up) || open(down)) {
+            left -= 1
+            let i = next(mut state, 4)
+            if next(mut state, 3) > 0 { step(mut c, mut s, mut up[i], mut state)? } else { step(mut s, mut c, mut down[i], mut state)? }
+        }
+        for f in up { assert f.ended && f.got.view_of() == f.data[..] }
+        for f in down { assert f.ended && f.got.view_of() == f.data[..] }
+    }
+}
+
+test "a write goes on as soon as a full socket takes bytes again" (seed: u64) {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(seed)
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let id = c.open_stream()?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { eagain_one_in: 2 })
+        let start = std.sys.Clock.now()
+        let data: Vec<u8> = ['x' for _ in 0..yamux.INITIAL_WINDOW]
+        c.write(id, data, .None)?
+        // Nothing here takes time, so any that passed was spent asleep with work to do.
+        assert std.sys.Clock.now() == start
+    }
+}
+
+test "a connection that dies at random fails and never hangs" (seed: u64) {
+    provide { std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.NetEnv } {
+        std.sim.Env.seed(seed)
+        let (c, s) = pair(Options {})?
+        defer Conn.close(move c)
+        defer Conn.close(move s)
+        let id = c.open_stream()?
+        assert s.accept_stream(secs(1))? == id
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, reset_one_in: 50, base_delay_ns: 100000 })
+        let state = seed
+        let f = Flow { stream: id, data: ['x' for _ in 0..5000000], got: std.bytes.Bytes.new() }
+        let failed: Option<Error> = .None
+        for _ in 0..100000 {
+            failed = (try step(mut c, mut s, mut f, mut state)).err()
+            if failed.is_some() { break }
+        }
+        assert failed.is_some()
+        // Whatever did arrive is right.
+        assert f.got.len() <= f.sent
+    }
+}
+
+test "a peer that takes nothing is given up" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let session = yamux.Config { window: 1 << 30 }
+        let c = connect(std.sys.SocketAddr.localhost(port), Options { session, patience: std.time.millis(300) })?
+        defer Conn.close(move c)
+        // The other end is taken but never read from, except to give a window far larger than the
+        // system's buffers.
+        let other = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move other)
+        let id = c.open_stream()?
+        std.sys.Net.send(other, frame(1, 2, id, 1 << 30))?
+        let data: Vec<u8> = ['x' for _ in 0..20000000]
+        let start = std.sys.Clock.now()
+        assert (try c.write(id, data, .None)).err() == .Some(Error.Silent)
+        let took = std.sys.Clock.now() - start
+        assert took >= 300000000 && took < 20000000000
+        assert c.session.outgoing().len() <= BACKLOG
+    }
+}
+
+test "closing with bytes still unread does not destroy what was sent" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let other = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move other)
+        // As much as the system holds, which is more than the calls below take in, and nothing that
+        // needs an answer.
+        std.sys.Net.set_nonblocking(other, true)?
+        let noise = std.bytes.Bytes.new()
+        for _ in 0..200000 { noise.push_bytes(frame(2, 2, 0, 0).view_of()) }
+        let at: u64 = 0
+        loop {
+            let n = std.sys.Net.send_from(other, noise, at) ?? 0
+            if n == 0 { break }
+            at += n
+        }
+        let c = accept(listener, Options { patience: std.time.millis(300) })?
+        let id = send_and_close(move c, 100000)?
+        assert id == 2
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(other, mut got, 1 << 20)? > 0 {}
+        assert got.len() > 100000
+        assert std.slice.to_vec(got.view_range(got.len() - 12, got.len())) == [0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+test "a peer that drops the connection has closed it" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let c = connect(std.sys.SocketAddr.localhost(port), Options {})?
+        defer Conn.close(move c)
+        let other = std.sys.Net.accept(listener)?
+        let _ = c.open_stream() ?? 0
+        std.sys.Clock.sleep(std.time.millis(50))
+        // Closing with something unread makes the system send a reset.
+        std.sys.Net.close_quiet(move other)
+        assert why(try c.next_event(secs(5))) == .Some(Error.Closed)
+    }
+}
+
+test "a peer that only sends cannot make the replies grow without end" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let c = connect(std.sys.SocketAddr.localhost(port), Options { patience: std.time.millis(300) })?
+        defer Conn.close(move c)
+        let other = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move other)
+        std.sys.Net.set_nonblocking(other, true)?
+        let pings = std.bytes.Bytes.new()
+        for i in 0..5000 { pings.push_bytes(frame(2, 1, 0, i.to_u32()).view_of()) }
+        let (at, most): (u64, u64) = (0, 0)
+        let ended: Option<Error> = .None
+        while ended.is_none() || ended == .Some(Error.TimedOut(0)) {
+            at += (std.sys.Net.send_from(other, pings, at) ?? 0)
+            if at == pings.len() { at = 0 }
+            ended = why(try c.next_event(secs(0)))
+            most = std.num.max(most, c.session.outgoing().len())
+        }
+        assert ended == .Some(Error.Silent)
+        assert most >= BACKLOG && most < BACKLOG + CHUNK * 2
+    }
+}
+
+test "dialing where nobody listens fails" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 1
+        std.sys.Net.close_quiet(move listener)
+        let refused = try { Conn.close(connect(std.sys.SocketAddr.localhost(port), Options {})?); false } catch { std.sys.IoError { .. } => true }
+        assert refused
+    }
+}
+
+/// Takes one connection and sends every stream back with a "!".
+priv fn shout(listener: std.os.Fd) needs { Io } fails { std.sys.IoError, Error } {
+    let s = accept(listener, Options {})?
+    defer Conn.close(move s)
+    loop {
+        let id = try { s.accept_stream(.None)? } catch {
+            Error.Closed => { return },
+            _ => ?,
+        }
+        let into = std.bytes.Bytes.new()
+        while s.read(id, mut into, 1 << 20, .None)? > 0 {}
+        into.push_byte('!')
+        s.write(id, into, .None)?
+        s.finish(id)?
+    }
+}
+
+priv fn ask(port: u16) -> bool needs { Io } fails { std.sys.IoError, Error, std.Malformed } {
+    let c = connect(std.sys.SocketAddr.localhost(port), Options {})?
+    defer Conn.close(move c)
+    for _ in 0..20 {
+        let id = c.open_stream()?
+        c.write(id, "hello", .None)?
+        c.finish(id)?
+        if read_all(mut c, id)? != "hello!" { return false }
+    }
+    true
+}
+
+test "each end can wait on its own thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (_, good) = all { shout(listener)?, ask(port)? }
+        assert good
+    }
+}
