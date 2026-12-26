@@ -475,8 +475,9 @@ test "a peer that drops the connection has closed it" {
         defer Conn.close(move c)
         let other = std.sys.Net.accept(listener)?
         let _ = c.open_stream() ?? 0
-        std.sys.Clock.sleep(std.time.millis(50))
-        // Closing with something unread makes the system send a reset.
+        // It has arrived once its first byte can be read. Closing with the rest unread makes the system send a reset.
+        let got = std.bytes.Bytes.new()
+        assert (std.sys.Net.recv_upto(other, mut got, 1) ?? 0) == 1
         std.sys.Net.close_quiet(move other)
         assert why(try c.next_event(secs(5))) == .Some(Error.Closed)
     }
