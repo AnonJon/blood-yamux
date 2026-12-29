@@ -1,5 +1,7 @@
 # yamux
 
+[![BloodPkg](https://bloodpkg.org/badge/anonjon/blood-yamux.svg)](https://bloodpkg.org/pkg/anonjon/blood-yamux/)
+
 Many independent streams over one connection, in [Blood](https://blood-lang.org). It speaks the
 [yamux protocol](https://github.com/hashicorp/yamux/blob/master/spec.md), so the other end can be
 HashiCorp's Go package or anything else that does.
